@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#![cfg(feature = "global")]
+
 // A separate test binary gives these assertions a fresh global registry.
 #[test]
 fn global_registry_tracks_distinct_text_and_preserves_symbols_when_shrunk() {

@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.4.0 - 2026-12-24
+
+### Added
+
+- Added the default-enabled `global` Cargo feature. Disable default features to build with scoped interning only.
+- Added the opt-in `cache-line-128` Cargo feature for 128-byte lookup shard alignment.
+
+### Changed
+
+- The global interner now uses 32 lookup shards, up from eight. Scoped interners still default to eight. Both interners align shards to 64 bytes by default to reduce false sharing between locks.
+- `Interner::intern` and `asylum::intern` now store new strings of up to 22 UTF-8 bytes inline, saving a separate allocation for the string bytes.
+- Reworked the Criterion suite to cover cold insertion and hot lookup for small and long strings, plus four-thread contention. Cold batches and hot samples run in fresh processes to isolate interner state. The contention timer excludes thread creation and joining. Each case generates a graph comparing scoped asylum, global asylum, the asylum 0.3.0 global interner, `ustr`, and owned `String`.
+
+### Removed
+
+- Removed the separate `cleanup_drop` benchmark.
+
+### Migration Notes
+
+- If you set `default-features = false` and call any global function (`intern`, `intern_static`, `size`, `capacity`, or `shrink_to_fit`), add `features = ["global"]` when upgrading.
+
 ## 0.3.0 - 2026-11-22
 
 ### Added

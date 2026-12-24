@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#![cfg(feature = "global")]
+
 use std::ptr;
 use std::sync::Barrier;
 use std::thread;

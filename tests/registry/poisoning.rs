@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use std::panic::catch_unwind;
-use std::sync::Mutex;
 
 use super::Registry;
 
@@ -10,7 +9,7 @@ fn capacity_panic_leaves_healthy_shards_unpoisoned() {
     let registry = Registry::<3>::new();
     assert!(
         catch_unwind(|| {
-            let _guard = registry.shards[1].lock().unwrap();
+            let _guard = registry.shards[1].table.lock().unwrap();
             panic!("simulated shard failure");
         })
         .is_err()
@@ -18,7 +17,10 @@ fn capacity_panic_leaves_healthy_shards_unpoisoned() {
 
     assert!(catch_unwind(|| registry.capacity()).is_err());
     assert_eq!(
-        registry.shards.each_ref().map(Mutex::is_poisoned),
+        registry
+            .shards
+            .each_ref()
+            .map(|shard| shard.table.is_poisoned()),
         [false, true, false]
     );
 }

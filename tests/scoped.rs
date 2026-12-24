@@ -6,6 +6,13 @@ use std::sync::Barrier;
 use std::thread;
 
 #[test]
+fn with_uses_the_eight_shard_interner_type() {
+    asylum::with(|interner: asylum::Interner<'_, 8>| {
+        let _: asylum::Interner<'_> = interner;
+    });
+}
+
+#[test]
 fn scoped_symbol_survives_growth_and_outlives_the_interner_handle() {
     asylum::with(|interner| {
         let input = String::from("scoped text");

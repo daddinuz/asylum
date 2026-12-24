@@ -1,14 +1,25 @@
 //! String interning with scoped and process-lifetime storage.
 //!
-//! Use [`asylum::with`](crate::with) to intern temporary text in a scope or
-//! [`asylum::intern`](crate::intern) to retain text for the life of the program.
-//! [`asylum::intern_static`](crate::intern_static) can store static input without
-//! copying its bytes.
+//! Use [`asylum::with`](crate::with) to intern temporary text in a scope.
+//! Scoped interners default to eight lookup shards. Use [`with_shards`] to
+//! choose a different count for a scope.
+//!
+//! # Cargo features
+//!
+//! - `global` (enabled by default) provides a 32-shard interner that retains
+//!   text for the life of the program. It enables the crate-level functions
+//!   `intern`, `intern_static`, `size`, `capacity`, and `shrink_to_fit`.
+//!   Disable default features for scoped interning only.
+//! - `cache-line-128` changes lookup shard alignment from 64 to 128 bytes.
+//!   This feature is off by default.
 
 use std::fmt::{self, Debug, Display, Formatter};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::marker::PhantomData;
-use std::sync::{LazyLock, Mutex};
+use std::str;
+#[cfg(feature = "global")]
+use std::sync::LazyLock;
+use std::sync::Mutex;
 
 use hashbrown::{DefaultHashBuilder, HashTable};
 
@@ -22,8 +33,6 @@ use hashbrown::{DefaultHashBuilder, HashTable};
 /// Direct comparison and collections of symbols require symbols from the same
 /// interner. Each call to [`asylum::with`](crate::with) or
 /// [`asylum::with_shards`](crate::with_shards) creates a separate interner.
-/// [`asylum::intern`](crate::intern) and [`asylum::intern_static`](crate::intern_static)
-/// use the same global interner.
 /// Use [`Symbol::as_str`] to compare text across interners.
 ///
 /// # Examples
@@ -39,16 +48,21 @@ use hashbrown::{DefaultHashBuilder, HashTable};
 ///     });
 /// });
 /// ```
-///
-/// The global interner and a scoped interner also produce distinct symbol types.
-///
-/// ```compile_fail
-/// let global = asylum::intern("text");
-/// asylum::with(|interner| {
-///     let scoped = interner.intern("text");
-///     let _symbols = [global, scoped];
-/// });
-/// ```
+#[cfg_attr(
+    feature = "global",
+    doc = r#"
+[`asylum::intern`](crate::intern) and [`asylum::intern_static`](crate::intern_static)
+share the global interner. Its symbols have a different type from scoped symbols.
+
+```compile_fail
+let global = asylum::intern("text");
+asylum::with(|interner| {
+    let scoped = interner.intern("text");
+    let _symbols = [global, scoped];
+});
+```
+"#
+)]
 #[derive(Clone, Copy)]
 pub struct Symbol<'a> {
     text: &'a Text,
@@ -136,7 +150,7 @@ impl Display for Symbol<'_> {
 ///
 /// Shared references to the interner support concurrent calls to [`Interner::intern`]
 /// within the scope.
-pub struct Interner<'id, const SHARDS: usize = DEFAULT_SHARD_COUNT> {
+pub struct Interner<'id, const SHARDS: usize = DEFAULT_SCOPED_SHARD_COUNT> {
     registry: Registry<'id, SHARDS>,
     entries: &'id boxcar::Vec<Text>,
     #[allow(unused)]
@@ -147,10 +161,12 @@ impl<'id, const SHARDS: usize> Interner<'id, SHARDS> {
     /// Interns text for the current scope.
     ///
     /// A new entry copies the input text, so the symbol can outlive the input.
-    /// Later calls with equal text reuse the same entry.
+    /// Copies of up to 22 UTF-8 bytes are stored inline in the entry.
+    /// Longer copies use a separate heap buffer. Later calls with equal text
+    /// reuse the same entry.
     pub fn intern(&self, s: &str) -> Symbol<'id> {
         let text = self.registry.get_or_insert_with(s, || {
-            let index = self.entries.push(Text::Owned(s.into()));
+            let index = self.entries.push(Text::copy_from(s));
             &self.entries[index]
         });
 
@@ -186,11 +202,9 @@ impl<'id, const SHARDS: usize> Interner<'id, SHARDS> {
 ///
 /// Scoped symbols remain valid throughout the callback, even if the interner
 /// handle is dropped early. The entries are freed when the callback returns
-/// or unwinds. The callback can return owned data or static symbols.
+/// or unwinds. Return owned text to use it outside the scope.
 ///
 /// # Examples
-///
-/// Return owned data to use the text outside the scope.
 ///
 /// ```
 /// let text = asylum::with(|interner| {
@@ -214,15 +228,16 @@ pub fn with<F, R>(f: F) -> R
 where
     F: for<'scope> FnOnce(Interner<'scope>) -> R,
 {
-    with_shards::<DEFAULT_SHARD_COUNT, R>(f)
+    with_shards::<DEFAULT_SCOPED_SHARD_COUNT, R>(f)
 }
 
 /// Runs a callback with a fresh interner that has `SHARDS` shards.
 ///
 /// Scoped entries are freed when the callback returns or unwinds.
 ///
-/// The shard array is stored inline. The compiler enforces a shard count from
-/// 1 through 128.
+/// The shard array is stored inline, so smaller shard counts reduce the stack
+/// space needed for the array. The compiler enforces a shard count from 1
+/// through 128.
 ///
 /// ```compile_fail,E0080
 /// asylum::with_shards::<0, _>(|_| ());
@@ -253,12 +268,15 @@ pub fn with_shards<const SHARDS: usize, R>(
 
 // ---
 
-static REGISTRY: LazyLock<Registry<'static, DEFAULT_SHARD_COUNT>> = LazyLock::new(Registry::new);
+#[cfg(feature = "global")]
+static REGISTRY: LazyLock<Registry<'static, GLOBAL_SHARD_COUNT>> = LazyLock::new(Registry::new);
 
 /// Interns text in the global interner.
 ///
 /// A new entry copies the input and stays allocated for the life of the program.
-/// Later calls with equal text reuse that entry, including calls to [`intern_static`].
+/// Copies of up to 22 UTF-8 bytes are stored inline in the entry.
+/// Longer copies use a separate heap buffer. If [`intern_static`] or `intern`
+/// already stored equal text, the existing entry is reused without copying.
 /// Use [`with`] if the text should be freed at the end of a scope.
 ///
 /// # Example
@@ -271,8 +289,9 @@ static REGISTRY: LazyLock<Registry<'static, DEFAULT_SHARD_COUNT>> = LazyLock::ne
 /// let text: &'static str = symbol.as_str();
 /// assert_eq!(text, "request");
 /// ```
+#[cfg(feature = "global")]
 pub fn intern(s: &str) -> Symbol<'static> {
-    intern_global(s, || Text::Owned(s.into()))
+    intern_global(s, || Text::copy_from(s))
 }
 
 /// Interns static text in the global interner.
@@ -287,10 +306,12 @@ pub fn intern(s: &str) -> Symbol<'static> {
 /// let keyword = asylum::intern_static("let");
 /// assert_eq!(keyword, asylum::intern("let"));
 /// ```
+#[cfg(feature = "global")]
 pub fn intern_static(s: &'static str) -> Symbol<'static> {
     intern_global(s, || Text::Static(s))
 }
 
+#[cfg(feature = "global")]
 fn intern_global(s: &str, create: impl FnOnce() -> Text) -> Symbol<'static> {
     let text = REGISTRY.get_or_insert_with(s, || Box::leak(Box::new(create())));
 
@@ -301,6 +322,7 @@ fn intern_global(s: &str, create: impl FnOnce() -> Text) -> Symbol<'static> {
 }
 
 /// Returns the number of distinct strings interned globally.
+#[cfg(feature = "global")]
 pub fn size() -> usize {
     REGISTRY.size()
 }
@@ -309,6 +331,7 @@ pub fn size() -> usize {
 ///
 /// This is the current size plus the least remaining room in any shard. The
 /// storage for interned text grows separately.
+#[cfg(feature = "global")]
 pub fn capacity() -> usize {
     REGISTRY.capacity()
 }
@@ -317,17 +340,29 @@ pub fn capacity() -> usize {
 ///
 /// All entries stay interned and existing symbols remain valid. Interning
 /// can continue in other shards while each table is being shrunk.
+#[cfg(feature = "global")]
 pub fn shrink_to_fit() {
     REGISTRY.shrink_to_fit();
 }
 
 // ---
 
-const DEFAULT_SHARD_COUNT: usize = 8;
+const DEFAULT_SCOPED_SHARD_COUNT: usize = 8;
+#[cfg(feature = "global")]
+const GLOBAL_SHARD_COUNT: usize = 32;
 const MAX_SHARD_COUNT: usize = 128;
 
+// Align each array element to the selected cache-line size to keep neighboring
+// locks on separate lines and reduce false sharing.
+#[cfg_attr(feature = "cache-line-128", repr(align(128)))]
+#[cfg_attr(not(feature = "cache-line-128"), repr(align(64)))]
+#[derive(Default)]
+struct Shard<'id> {
+    table: Mutex<HashTable<&'id Text>>,
+}
+
 struct Registry<'id, const SHARDS: usize> {
-    shards: [Mutex<HashTable<&'id Text>>; SHARDS],
+    shards: [Shard<'id>; SHARDS],
     hash_builder: DefaultHashBuilder,
 }
 
@@ -342,7 +377,7 @@ impl<'id, const SHARDS: usize> Registry<'id, SHARDS> {
         };
 
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(HashTable::new())),
+            shards: std::array::from_fn(|_| Shard::default()),
             hash_builder: DefaultHashBuilder::default(),
         }
     }
@@ -351,14 +386,14 @@ impl<'id, const SHARDS: usize> Registry<'id, SHARDS> {
         let hash = self.hash_builder.hash_one(text);
         // Leave the lower hash bits for bucket selection within the shard.
         let index = (hash >> 32) as usize % SHARDS;
-        let mut shard = self.shards[index].lock().unwrap();
+        let mut table = self.shards[index].table.lock().unwrap();
 
-        if let Some(&entry) = shard.find(hash, |entry| entry.as_str() == text) {
+        if let Some(&entry) = table.find(hash, |entry| entry.as_str() == text) {
             return entry;
         }
 
         let entry = create();
-        shard.insert_unique(hash, entry, |entry| {
+        table.insert_unique(hash, entry, |entry| {
             self.hash_builder.hash_one(entry.as_str())
         });
 
@@ -368,7 +403,7 @@ impl<'id, const SHARDS: usize> Registry<'id, SHARDS> {
     fn size(&self) -> usize {
         self.shards
             .iter()
-            .map(|shard| shard.lock().unwrap().len())
+            .map(|shard| shard.table.lock().unwrap().len())
             .sum()
     }
 
@@ -376,7 +411,7 @@ impl<'id, const SHARDS: usize> Registry<'id, SHARDS> {
         // Hold all shards in index order for a consistent capacity snapshot.
         let mut guards = [const { None }; SHARDS];
         for (slot, shard) in guards.iter_mut().zip(&self.shards) {
-            match shard.lock() {
+            match shard.table.lock() {
                 Ok(guard) => *slot = Some(guard),
                 Err(error) => {
                     drop(error);
@@ -401,6 +436,7 @@ impl<'id, const SHARDS: usize> Registry<'id, SHARDS> {
     fn shrink_to_fit(&self) {
         for shard in &self.shards {
             shard
+                .table
                 .lock()
                 .unwrap()
                 .shrink_to_fit(|entry| self.hash_builder.hash_one(entry.as_str()));
@@ -410,16 +446,43 @@ impl<'id, const SHARDS: usize> Registry<'id, SHARDS> {
 
 // ---
 
+const INLINE_CAPACITY: usize = 22;
+
 // Table keys compare and hash by text. Symbols use the address of the key.
 enum Text {
     Owned(Box<str>),
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_CAPACITY],
+    },
+    #[cfg(feature = "global")]
     Static(&'static str),
 }
 
 impl Text {
+    fn copy_from(s: &str) -> Self {
+        let len = s.len();
+        if len > INLINE_CAPACITY {
+            return Self::Owned(s.into());
+        }
+
+        let mut bytes = [0; INLINE_CAPACITY];
+        bytes[..len].copy_from_slice(s.as_bytes());
+        Self::Inline {
+            len: len as u8,
+            bytes,
+        }
+    }
+
     const fn as_str(&self) -> &str {
         match self {
             Self::Owned(s) => s,
+            Self::Inline { len, bytes } => {
+                let (text, _) = bytes.split_at(*len as usize);
+                // SAFETY: The prefix stores the complete bytes of the original `&str`.
+                unsafe { str::from_utf8_unchecked(text) }
+            }
+            #[cfg(feature = "global")]
             Self::Static(s) => s,
         }
     }
@@ -439,3 +502,7 @@ impl InvariantLifetime<'_> {
 #[cfg(test)]
 #[path = "../tests/registry/poisoning.rs"]
 mod poisoning_tests;
+
+#[cfg(test)]
+#[path = "../tests/registry/text.rs"]
+mod text_tests;

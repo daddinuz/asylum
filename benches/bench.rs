@@ -1,273 +1,260 @@
+use std::env;
 use std::hint::black_box;
-use std::sync::{Barrier, LazyLock};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Barrier, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{Criterion, SamplingMode, Throughput};
 use ustr::Ustr;
 
-const UNIQUE_WORDS: usize = 2048;
-const DUPLICATE_WORDS: usize = 2048;
-const DUPLICATE_VOCABULARY: usize = 32;
+const SCOPED: &str = "asylum_scoped";
+const GLOBAL: &str = "asylum_global";
+const PREVIOUS: &str = "asylum_0.3.0";
+const USTR: &str = "ustr";
+const STRING: &str = "string";
+const IMPLEMENTATIONS: [&str; 5] = [SCOPED, GLOBAL, PREVIOUS, USTR, STRING];
+
 const CONTENTION_WORDS: usize = 512;
 const CONTENTION_THREADS: usize = 4;
+const COLD_SAMPLE: &str = "--cold-sample";
+const HOT_SAMPLE: &str = "--hot-sample";
 
-static BOUNDED_WORDS: LazyLock<Vec<String>> = LazyLock::new(|| generated_words(2048, 8, 64));
-static LONG_WORDS: LazyLock<Vec<String>> = LazyLock::new(|| generated_words(512, 128, 256));
+fn words(size: &str) -> Vec<String> {
+    match size {
+        "small" => include_str!("english.txt")
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+        "long" => (0..512)
+            .map(|index| {
+                let len = 128 + index % 129;
+                let mut word = format!("{index:04x}_");
+                word.extend((word.len()..len).map(|offset| char::from(b'a' + (offset % 26) as u8)));
+                word
+            })
+            .collect(),
+        _ => panic!("unknown string workload {size}"),
+    }
+}
 
-fn generated_words(count: usize, min_bytes: usize, max_bytes: usize) -> Vec<String> {
-    (0..count)
-        .map(|index| {
-            let target_len = min_bytes + index % (max_bytes - min_bytes + 1);
-            let mut word = format!("{index:04x}_");
-
-            while word.len() < target_len {
-                let byte = b'a' + ((index + word.len()) % 26) as u8;
-                word.push(char::from(byte));
-            }
-
-            word
-        })
+fn intern_words<T>(words: &[String], mut intern: impl FnMut(&str) -> T) -> Vec<T> {
+    words
+        .iter()
+        .map(|word| intern(black_box(word.as_str())))
         .collect()
 }
 
-fn intern_words<T>(words: &[&'static str], mut intern: impl FnMut(&'static str) -> T) -> Vec<T> {
-    words.iter().map(|&word| intern(black_box(word))).collect()
+fn time_insertions<T>(words: &[String], intern: impl FnMut(&str) -> T) -> Duration {
+    let start = Instant::now();
+    let outputs = intern_words(words, intern);
+    let elapsed = start.elapsed();
+    black_box(outputs);
+    elapsed
 }
 
-fn bench_cold_from_empty(c: &mut Criterion, workload: &str, words: &[&'static str]) {
-    let mut group = c.benchmark_group(format!("cold_from_empty/{workload}"));
-    group.throughput(Throughput::Elements(words.len() as u64));
-
-    group.bench_function("asylum_scoped", |b| {
-        b.iter_custom(|iters| {
-            let mut elapsed = Duration::ZERO;
-            for _ in 0..iters {
-                elapsed += asylum::with(|interner| {
-                    let start = Instant::now();
-                    let symbols = intern_words(words, |word| interner.intern(word));
-                    let elapsed = start.elapsed();
-                    black_box(symbols);
-                    elapsed
-                });
-            }
-            elapsed
-        });
-    });
-
-    group.bench_function("asylum_previous", |b| {
-        b.iter_batched(
-            asylum_previous::shrink_to_fit,
-            |_| intern_words(words, asylum_previous::intern),
-            BatchSize::PerIteration,
-        );
-    });
-    asylum_previous::shrink_to_fit();
-
-    group.bench_function("ustr", |b| {
-        b.iter_batched(
-            || {
-                // SAFETY: Each iteration drops its symbols before the next reset.
-                unsafe { ustr::_clear_cache() }
-            },
-            |_| intern_words(words, Ustr::from),
-            BatchSize::PerIteration,
-        );
-    });
-
-    group.bench_function("string_alloc", |b| {
-        b.iter_batched(
-            || (),
-            |_| intern_words(words, str::to_owned),
-            BatchSize::PerIteration,
-        );
-    });
+fn cold_sample(implementation: &str, size: &str) {
+    let words = words(size);
+    let elapsed = match implementation {
+        SCOPED => asylum::with(|interner| time_insertions(&words, |word| interner.intern(word))),
+        GLOBAL => {
+            assert_eq!(asylum::size(), 0);
+            time_insertions(&words, asylum::intern)
+        }
+        PREVIOUS => {
+            assert_eq!(asylum_previous::size(), 0);
+            time_insertions(&words, asylum_previous::intern)
+        }
+        USTR => {
+            assert_eq!(ustr::num_entries(), 0);
+            time_insertions(&words, Ustr::from)
+        }
+        STRING => time_insertions(&words, str::to_owned),
+        _ => panic!("unknown benchmark implementation {implementation}"),
+    };
+    println!("{}", elapsed.as_nanos());
 }
 
-fn bench_hot_lookup(c: &mut Criterion, workload: &str, words: &[&'static str]) {
-    let mut group = c.benchmark_group(format!("hot_lookup/{workload}"));
-    group.throughput(Throughput::Elements(words.len() as u64));
-
-    asylum::with(|interner| {
-        intern_words(words, |word| interner.intern(word));
-        group.bench_function("asylum_scoped", |b| {
-            b.iter(|| {
-                let symbols = intern_words(words, |word| interner.intern(word));
-                black_box(&symbols);
-            });
-        });
-    });
-
-    intern_words(words, asylum::intern_static);
-    group.bench_function("asylum_global", |b| {
-        b.iter(|| {
-            let symbols = intern_words(words, asylum::intern);
-            black_box(&symbols);
-        });
-    });
-
-    let guards = intern_words(words, asylum_previous::intern);
-    group.bench_function("asylum_previous", |b| {
-        b.iter(|| {
-            let symbols = intern_words(words, asylum_previous::intern);
-            black_box(&symbols);
-        });
-    });
-    drop(guards);
-    asylum_previous::shrink_to_fit();
-
-    intern_words(words, Ustr::from);
-    group.bench_function("ustr", |b| {
-        b.iter(|| {
-            let symbols = intern_words(words, Ustr::from);
-            black_box(&symbols);
-        });
-    });
-
-    group.bench_function("string_alloc", |b| {
-        b.iter(|| {
-            let strings = intern_words(words, str::to_owned);
-            black_box(&strings);
-        });
-    });
+fn sample_duration(command: &mut Command) -> Duration {
+    let output = command.output().expect("start benchmark sample process");
+    assert!(
+        output.status.success(),
+        "benchmark sample process exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let nanos = std::str::from_utf8(&output.stdout)
+        .expect("benchmark sample output is UTF-8")
+        .trim()
+        .parse()
+        .expect("benchmark sample returns an elapsed time in nanoseconds");
+    Duration::from_nanos(nanos)
 }
 
-fn bench_cleanup(c: &mut Criterion, workload: &str, words: &[&'static str]) {
-    let mut group = c.benchmark_group(format!("cleanup_drop/{workload}"));
-    group.throughput(Throughput::Elements(words.len() as u64));
+fn bench_cold(c: &mut Criterion, executable: &Path, size: &str, word_count: usize) {
+    let mut group = c.benchmark_group(format!("cold_{size}"));
+    group.throughput(Throughput::Elements(word_count as u64));
+    group.sampling_mode(SamplingMode::Flat);
 
-    group.bench_function("asylum_scoped", |b| {
-        b.iter_custom(|iters| {
-            let mut elapsed = Duration::ZERO;
-            for _ in 0..iters {
-                let start = asylum::with(|interner| {
-                    let symbols = intern_words(words, |word| interner.intern(word));
-                    let start = Instant::now();
-                    drop(black_box(symbols));
-                    start
-                });
-                // The lookup tables and arena have both been dropped.
-                elapsed += start.elapsed();
-            }
-            elapsed
+    for implementation in IMPLEMENTATIONS {
+        let mut command = Command::new(executable);
+        command.args([COLD_SAMPLE, implementation, size]);
+
+        group.bench_function(implementation, |b| {
+            // Starting a new process resets the process-lifetime interners.
+            b.iter_custom(|iters| (0..iters).map(|_| sample_duration(&mut command)).sum());
         });
-    });
-
-    group.bench_function("asylum_previous", |b| {
-        b.iter_batched(
-            || intern_words(words, asylum_previous::intern),
-            |symbols| {
-                drop(black_box(symbols));
-                asylum_previous::shrink_to_fit();
-            },
-            BatchSize::PerIteration,
-        );
-    });
-
-    group.bench_function("string_drop", |b| {
-        b.iter_batched(
-            || intern_words(words, str::to_owned),
-            |strings| drop(black_box(strings)),
-            BatchSize::PerIteration,
-        );
-    });
-}
-
-fn bench_hot_contention(c: &mut Criterion, words: &[&'static str]) {
-    let words = &words[..CONTENTION_WORDS];
-    let mut group = c.benchmark_group("hot_contention");
-    group.throughput(Throughput::Elements(
-        (words.len() * CONTENTION_THREADS) as u64,
-    ));
-
-    asylum::with(|interner| {
-        intern_words(words, |word| interner.intern(word));
-        group.bench_function("asylum_scoped", |b| {
-            b.iter_custom(|iters| time_parallel(iters, words, |word| interner.intern(word)));
-        });
-    });
-
-    intern_words(words, asylum::intern_static);
-    group.bench_function("asylum_global", |b| {
-        b.iter_custom(|iters| time_parallel(iters, words, asylum::intern));
-    });
-
-    let guards = intern_words(words, asylum_previous::intern);
-    group.bench_function("asylum_previous", |b| {
-        b.iter_custom(|iters| time_parallel(iters, words, asylum_previous::intern));
-    });
-    drop(guards);
-    asylum_previous::shrink_to_fit();
-
-    intern_words(words, Ustr::from);
-    group.bench_function("ustr", |b| {
-        b.iter_custom(|iters| time_parallel(iters, words, Ustr::from));
-    });
-
-    group.bench_function("string_alloc", |b| {
-        b.iter_custom(|iters| time_parallel(iters, words, str::to_owned));
-    });
+    }
+    group.finish();
 }
 
 fn time_parallel<T>(
     iters: u64,
-    words: &[&'static str],
-    intern: impl Fn(&'static str) -> T + Sync,
+    words: &[String],
+    threads: usize,
+    intern: &(impl Fn(&str) -> T + Sync),
 ) -> Duration {
-    let ready = Barrier::new(CONTENTION_THREADS + 1);
-    let start = Barrier::new(CONTENTION_THREADS + 1);
+    let proceed = OnceLock::new();
+    let ready = Barrier::new(threads + 1);
+    let start = Barrier::new(threads + 1);
+    let mut finish_times = vec![Instant::now(); threads];
 
-    thread::scope(|scope| {
-        let workers: Vec<_> = (0..CONTENTION_THREADS)
-            .map(|_| {
-                scope.spawn(|| {
+    let started_at = thread::scope(|scope| {
+        for finished_at in &mut finish_times {
+            if let Err(error) = thread::Builder::new().spawn_scoped(scope, || {
+                if *proceed.wait() {
                     ready.wait();
                     start.wait();
-
                     for _ in 0..iters {
-                        let symbols = intern_words(words, &intern);
-                        black_box(&symbols);
+                        black_box(intern_words(words, intern));
                     }
-                })
-            })
-            .collect();
+                    *finished_at = Instant::now();
+                }
+            }) {
+                // Release the workers already started so the scope can join them.
+                proceed.set(false).unwrap();
+                panic!("could not start contention benchmark worker: {error}");
+            }
+        }
 
+        proceed.set(true).unwrap();
         ready.wait();
         let started_at = Instant::now();
         start.wait();
-
-        for worker in workers {
-            worker.join().unwrap();
-        }
-
-        started_at.elapsed()
-    })
+        started_at
+    });
+    // Measure through the last worker's final batch, excluding teardown and joins.
+    finish_times.into_iter().max().unwrap() - started_at
 }
 
-fn criterion_benchmark(c: &mut Criterion) {
-    let unique: Vec<_> = include_str!("english.txt")
-        .lines()
-        .take(UNIQUE_WORDS)
-        .collect();
-    let duplicate_heavy: Vec<_> = (0..DUPLICATE_WORDS)
-        .map(|index| unique[index % DUPLICATE_VOCABULARY])
-        .collect();
-    let bounded: Vec<_> = BOUNDED_WORDS.iter().map(String::as_str).collect();
-    let long: Vec<_> = LONG_WORDS.iter().map(String::as_str).collect();
-
-    for (workload, words) in [
-        ("short_2048", unique.as_slice()),
-        ("duplicate_heavy_2048_from_32", &duplicate_heavy),
-        ("bounded_64_2048", &bounded),
-        ("long_stress_128_256_512", &long),
-    ] {
-        bench_cold_from_empty(c, workload, words);
-        bench_hot_lookup(c, workload, words);
-        bench_cleanup(c, workload, words);
+fn time_hot<T>(
+    iters: u64,
+    words: &[String],
+    threads: usize,
+    prepopulate: bool,
+    intern: impl Fn(&str) -> T + Sync,
+) -> Duration {
+    if prepopulate {
+        black_box(intern_words(words, &intern));
     }
 
-    bench_hot_contention(c, &unique);
+    if threads == 1 {
+        let start = Instant::now();
+        for _ in 0..iters {
+            black_box(intern_words(words, &intern));
+        }
+        start.elapsed()
+    } else {
+        time_parallel(iters, words, threads, &intern)
+    }
 }
 
-criterion_group!(benches, criterion_benchmark);
-criterion_main!(benches);
+fn hot_workload(case: &str) -> (Vec<String>, usize) {
+    match case {
+        "hot_small" => (words("small"), 1),
+        "hot_long" => (words("long"), 1),
+        "hot_contention" => {
+            let mut words = words("small");
+            words.truncate(CONTENTION_WORDS);
+            (words, CONTENTION_THREADS)
+        }
+        _ => panic!("unknown hot benchmark case {case}"),
+    }
+}
+
+fn hot_sample(implementation: &str, case: &str, iters: u64) {
+    let (words, threads) = hot_workload(case);
+    let elapsed = match implementation {
+        SCOPED => asylum::with(|interner| {
+            time_hot(iters, &words, threads, true, |word| interner.intern(word))
+        }),
+        GLOBAL => time_hot(iters, &words, threads, true, asylum::intern),
+        PREVIOUS => time_hot(iters, &words, threads, true, asylum_previous::intern),
+        USTR => time_hot(iters, &words, threads, true, Ustr::from),
+        STRING => time_hot(iters, &words, threads, false, str::to_owned),
+        _ => panic!("unknown benchmark implementation {implementation}"),
+    };
+    println!("{}", elapsed.as_nanos());
+}
+
+fn bench_hot(c: &mut Criterion, executable: &Path, case: &str) {
+    let (words, threads) = hot_workload(case);
+    let mut group = c.benchmark_group(case);
+    group.throughput(Throughput::Elements((words.len() * threads) as u64));
+    group.sampling_mode(SamplingMode::Flat);
+
+    for implementation in IMPLEMENTATIONS {
+        group.bench_function(implementation, |b| {
+            // Each process prepopulates its cache with only this workload.
+            b.iter_custom(|iters| {
+                sample_duration(
+                    Command::new(executable)
+                        .args([HOT_SAMPLE, implementation, case])
+                        .arg(iters.to_string()),
+                )
+            });
+        });
+    }
+    group.finish();
+}
+
+fn main() {
+    let mut args = env::args().skip(1);
+    match args.next().as_deref() {
+        Some(COLD_SAMPLE) => {
+            let implementation = args.next().expect("cold benchmark implementation");
+            let size = args.next().expect("cold benchmark string size");
+            cold_sample(&implementation, &size);
+            return;
+        }
+        Some(HOT_SAMPLE) => {
+            let implementation = args.next().expect("hot benchmark implementation");
+            let case = args.next().expect("hot benchmark case");
+            let iters = args
+                .next()
+                .expect("hot benchmark iteration count")
+                .parse()
+                .expect("iteration count is an integer");
+            hot_sample(&implementation, &case, iters);
+            return;
+        }
+        _ => {}
+    }
+
+    let mut criterion = Criterion::default()
+        .warm_up_time(Duration::from_millis(150))
+        .measurement_time(Duration::from_millis(350))
+        .sample_size(15)
+        .nresamples(10_000)
+        .configure_from_args();
+
+    let executable = env::current_exe().expect("find benchmark executable");
+    for size in ["small", "long"] {
+        bench_cold(&mut criterion, &executable, size, words(size).len());
+    }
+    for case in ["hot_small", "hot_long", "hot_contention"] {
+        bench_hot(&mut criterion, &executable, case);
+    }
+    criterion.final_summary();
+}

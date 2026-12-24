@@ -12,9 +12,25 @@ Symbols from the same interner compare and hash by entry identity in constant ti
 
 ## Installation
 
+Asylum requires Rust 1.86 or later.
+
 ```toml
 [dependencies]
-asylum = "0.3"
+asylum = "0.4"
+```
+
+The `global` feature is enabled by default. For scoped interning only, disable default features.
+
+```toml
+[dependencies]
+asylum = { version = "0.4", default-features = false }
+```
+
+Scoped and global interners align each lookup shard to 64 bytes by default to reduce false sharing between locks. Enable the `cache-line-128` Cargo feature for 128-byte alignment and a larger shard array.
+
+```toml
+[dependencies]
+asylum = { version = "0.4", features = ["cache-line-128"] }
 ```
 
 ## Scoped interning
@@ -39,16 +55,15 @@ let name = asylum::with(|interner| {
 assert_eq!(name, "request");
 ```
 
-A scoped interner uses eight shards by default.
-Use `asylum::with_shards::<N, _>` to choose between 1 and 128 shards.
+Scoped interners use eight shards by default.
+Use `asylum::with_shards::<N, _>` to choose between 1 and 128 shards for a scope. Smaller shard counts reduce the stack space needed for the inline shard array.
 Threads can share the interner by reference within the scope.
 
 ## Global interning
 
-Use `asylum::intern` to intern any `&str` for the life of the program.
-It copies the input when creating an entry.
-For static text such as keywords, `asylum::intern_static` can create an entry that borrows the input bytes.
-Both functions use the same global interner and return the same `Symbol<'static>` for equal text.
+The default `global` feature enables a 32-shard interner that retains entries for the life of the program.
+When creating an entry, `asylum::intern` copies any `&str` and `asylum::intern_static` borrows the bytes of a `&'static str`.
+Whichever function creates the entry determines its storage. Both return the same `Symbol<'static>` for equal text.
 
 ```rust
 let input = String::from("request");
@@ -64,19 +79,29 @@ assert_eq!(keyword, asylum::intern("let"));
 
 ## Symbols and lookup tables
 
-- To compare text across interners, use `as_str()`. A symbol also compares by contents with a `&str`, `String`, or `&String` on the right of `==`.
+Both interners store copied strings of up to 22 UTF-8 bytes inline in the entry. Longer copies use a separate heap buffer.
+
+To compare text across interners, use `as_str()`. A symbol also compares by contents with a `&str`, `String`, or `&String` on the right of `==`.
+
+The following methods are available on `Interner`. With `global` enabled, the corresponding functions at the crate root operate on the global interner.
+
 - `size()` reports the number of distinct entries in the selected interner.
 - `capacity()` reports the number of distinct entries the lookup tables can hold without growing, regardless of which shard receives the next insertions. It is the current size plus the least headroom among the shards. Text storage grows separately.
 - `shrink_to_fit()` shrinks the lookup tables around their current entries and preserves all symbols.
 
 ## Benchmarks
 
-Run the Criterion suite with `cargo bench`. The benchmarks compare asylum 0.3 with asylum 0.2, `ustr`, and owned `String` across short, duplicate-heavy, bounded 8–64 byte, and long 128–256 byte strings.
+Run `cargo bench --bench bench` with the `global` feature enabled to compare scoped asylum, global asylum, the asylum 0.3.0 global interner, `ustr`, and owned `String`. Criterion writes a comparison graph for each case, linked from `target/criterion/report/index.html`.
 
-- `cold_from_empty` times filling a fresh scoped interner, an emptied 0.2 pool, or a cleared `ustr` cache. Reset and teardown are outside the measurement. The `String` baseline copies the inputs.
-- `hot_lookup` times repeated lookups in pre-populated interners, including both the scoped and global APIs. The `String` baseline still copies the inputs.
-- `cleanup_drop` times freeing a populated scope, dropping the 0.2 handles and shrinking its pool, or dropping owned strings.
-- `hot_contention` runs the hot workload concurrently on four threads.
+`cold_small` and `hot_small` use 2,048 distinct English words of 3–8 bytes. `cold_long` and `hot_long` use 512 distinct generated strings of 128–256 bytes.
+
+- `cold_small` and `cold_long` time insertion into empty interners. Each batch runs in a fresh process. The timer starts after process startup, interner initialization, and input preparation, and stops before teardown.
+- `hot_small` and `hot_long` time repeated lookups against pre-populated interners.
+- `hot_contention` runs four threads over the same first 512 English words. Timing starts just before the workers are released and ends when the last worker finishes its final batch. Thread creation and joining are excluded.
+
+Each hot sample starts in a fresh process. Before timing, interners preload only the keys for that case, and global asylum uses `asylum::intern`. The `String` baseline copies the inputs every time. All cases collect results in a vector. Cold cases stop timing before dropping the results. Hot cases include dropping each batch of results.
+
+Each implementation gets 15 samples per case by default. Run a single case with `cargo bench --bench bench -- hot_contention`.
 
 ## License
 
